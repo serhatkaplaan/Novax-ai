@@ -17,7 +17,7 @@ permissions:
 jobs:
   build:
     name: Nova AI Release Build
-    runs-on: macos-15
+    runs-on: macos
     timeout-minutes: 60
 
     env:
