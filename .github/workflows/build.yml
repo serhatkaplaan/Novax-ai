@@ -1,3 +1,4 @@
+
 name: Nova AI iOS IPA Build
 
 on:
@@ -6,122 +7,240 @@ on:
     branches:
       - main
 
+# Gereksiz paralel build işlemlerini engeller.
+concurrency:
+  group: nova-ai-ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   build:
+    name: Build Nova AI IPA
     runs-on: macos-15
+    timeout-minutes: 45
+
+    env:
+      PROJECT_SOURCE: ${{ github.workspace }}/build-src
+      DERIVED_DATA: ${{ runner.temp }}/NovaAI-DerivedData
 
     steps:
+      # 1. Repository
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Select Xcode
-        run: |
-          if [ -d /Applications/Xcode_16.4.app ]; then
-            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
-          fi
-          xcodebuild -version
-      - name: Install XcodeGen
-        run: |
-          brew install xcodegen
-          xcodegen --version
-      - name: Extract ZIP
+      # 2. Xcode kontrolü
+      - name: Configure Xcode
         run: |
           set -e
+
+          echo "===== XCODE VERSION ====="
+          xcodebuild -version
+
+          echo "===== AVAILABLE SDKs ====="
+          xcodebuild -showsdks
+
+          echo "===== SYSTEM ====="
+          sw_vers
+          sysctl -n hw.ncpu
+
+      # 3. XcodeGen kurulumu
+      - name: Install XcodeGen
+        run: |
+          set -e
+
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+          xcodegen --version
+
+      # 4. ZIP dosyasını aç ve projeyi bul
+      - name: Extract and Detect Source
+        run: |
+          set -euo pipefail
+
           ZIP="$GITHUB_WORKSPACE/novax-ai.zip"
-          if [ ! -f "$ZIP" ]; then
-            echo "ERROR: novax-ai.zip bulunamadi!"
+
+          mkdir -p "$PROJECT_SOURCE"
+
+          if [ -f "$ZIP" ]; then
+            echo "ZIP bulundu, açılıyor..."
+            unzip -q "$ZIP" -d "$PROJECT_SOURCE"
+          else
+            echo "ZIP bulunamadı. Repository kontrol ediliyor..."
+            cp -R "$GITHUB_WORKSPACE/." "$PROJECT_SOURCE/"
+          fi
+
+          PROJECT_FILE=$(find "$PROJECT_SOURCE" \
+            -name project.yml \
+            -not -path '*/.git/*' \
+            -print -quit)
+
+          PROJECT_PATH=$(find "$PROJECT_SOURCE" \
+            -name "*.xcodeproj" \
+            -not -path '*/.git/*' \
+            -print -quit)
+
+          if [ -n "$PROJECT_FILE" ]; then
+            PROJECT_DIR=$(dirname "$PROJECT_FILE")
+            echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+            echo "PROJECT_YML=$PROJECT_FILE" >> "$GITHUB_ENV"
+
+            echo "XcodeGen yapılandırması bulundu."
+            echo "Proje: $PROJECT_DIR"
+
+          elif [ -n "$PROJECT_PATH" ]; then
+            PROJECT_DIR=$(dirname "$PROJECT_PATH")
+            echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+            echo "EXISTING_PROJECT=$PROJECT_PATH" >> "$GITHUB_ENV"
+
+            echo "Hazır Xcode projesi bulundu."
+
+          else
+            echo "HATA: project.yml veya xcodeproj bulunamadı!"
+            find "$PROJECT_SOURCE" -maxdepth 5 -type f | head -150
             exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/extracted"
-          unzip -o "$ZIP" -d "$RUNNER_TEMP/extracted"
-          PROJECT_FILE=$(find "$RUNNER_TEMP/extracted" -name project.yml -print -quit)
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: project.yml bulunamadi!"
-            find "$RUNNER_TEMP/extracted" -maxdepth 4 -type f | head -100
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Bulunan proje: $PROJECT_DIR"
+
+      # 5. Swift Package Manager önbelleği
+      - name: Cache Swift Packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/NovaAI-DerivedData/SourcePackages
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-nova-spm-${{ hashFiles('build-src/**/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-nova-spm-
+
+      # 6. Xcode projesi oluştur
       - name: Generate Xcode Project
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          set -e
-          xcodegen generate
-          echo "===== GENERATED PROJECTS ====="
-          find "$PWD" -name "*.xcodeproj" -print
+          set -euo pipefail
+
+          if [ -f "$PROJECT_DIR/project.yml" ]; then
+            xcodegen generate
+          else
+            echo "Mevcut Xcode projesi kullanılacak."
+          fi
+
+          echo "===== PROJECT FILES ====="
+          find "$PROJECT_DIR" -maxdepth 3 \
+            -name "*.xcodeproj" -print
+
+      # 7. Proje ve Scheme tespiti
       - name: Detect Project and Scheme
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          set -e
-          PROJECT_PATH=$(find "$PWD" -name "*.xcodeproj" -print -quit)
+          set -euo pipefail
+
+          PROJECT_PATH=$(find "$PROJECT_DIR" \
+            -maxdepth 3 \
+            -name "*.xcodeproj" \
+            -print -quit)
+
           if [ -z "$PROJECT_PATH" ]; then
-            echo "ERROR: Xcode project olusturulamadi!"
+            echo "HATA: Xcode projesi bulunamadı!"
             exit 1
           fi
+
           PROJECT_NAME=$(basename "$PROJECT_PATH" .xcodeproj)
-          echo "Bulunan Xcode projesi: $PROJECT_NAME"
-          xcodebuild -list -json -project "$PROJECT_PATH" > "$RUNNER_TEMP/project-list.json"
-          SCHEME=$(python3 -c '
-          import json, sys
+
+          xcodebuild -list -json \
+            -project "$PROJECT_PATH" \
+            > "$RUNNER_TEMP/project-list.json"
+
+          SCHEME=$(python3 - "$RUNNER_TEMP/project-list.json" "$PROJECT_NAME" <<'PY'
+          import json
+          import sys
+
           with open(sys.argv[1]) as f:
               data = json.load(f)
+
           project = data.get("project", {})
           schemes = project.get("schemes", [])
+
           if not schemes:
-              print("ERROR: Scheme bulunamadi!", file=sys.stderr)
+              print("Scheme bulunamadı!", file=sys.stderr)
               sys.exit(1)
-          name = sys.argv[2]
-          if name in schemes:
-              print(name)
+
+          preferred = sys.argv[2]
+
+          if preferred in schemes:
+              print(preferred)
           else:
               print(schemes[0])
-          ' "$RUNNER_TEMP/project-list.json" "$PROJECT_NAME")
+          PY
+          )
+
           echo "PROJECT_PATH=$PROJECT_PATH" >> "$GITHUB_ENV"
           echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-          echo "Seçilen proje: $PROJECT_NAME"
-          echo "Seçilen scheme: $SCHEME"
-      - name: Build iOS Archive
+
+          echo "PROJECT: $PROJECT_NAME"
+          echo "SCHEME: $SCHEME"
+
+      # 8. Hızlı Release Build
+      - name: Build Nova AI
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -eo pipefail
+
+          mkdir -p "$DERIVED_DATA"
+
           xcodebuild \
             -project "$PROJECT_PATH" \
             -scheme "$SCHEME" \
-            -sdk iphoneos \
             -configuration Release \
+            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/NovaAI.xcarchive" \
+            -derivedDataPath "$DERIVED_DATA" \
+            -clonedSourcePackagesDirPath "$DERIVED_DATA/SourcePackages" \
+            -parallelizeTargets \
+            -jobs "$(sysctl -n hw.ncpu)" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            archive 2>&1 | tee "$RUNNER_TEMP/build.log"
-      - name: Show Build Errors
-        if: failure()
+            build \
+            2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # 9. IPA oluştur
+      - name: Package Unsigned IPA
         run: |
-          echo "===== BUILD ERRORS ====="
-          if [ -f "$RUNNER_TEMP/build.log" ]; then
-            grep -E "error:|warning:" "$RUNNER_TEMP/build.log" | sort -u | head -80 || true
-          fi
-      - name: Package IPA
-        run: |
-          set -e
-          ARCHIVE="$RUNNER_TEMP/NovaAI.xcarchive"
-          APP_DIR="$ARCHIVE/Products/Applications"
-          APP_PATH=$(find "$APP_DIR" -maxdepth 1 -type d -name "*.app" -print -quit)
+          set -euo pipefail
+
+          APP_DIR="$DERIVED_DATA/Build/Products/Release-iphoneos"
+
+          APP_PATH=$(find "$APP_DIR" \
+            -maxdepth 1 \
+            -type d \
+            -name "*.app" \
+            -print -quit)
+
           if [ -z "$APP_PATH" ]; then
-            echo "ERROR: Archive içerisinde .app bulunamadi!"
-            find "$ARCHIVE" -maxdepth 5 -print
+            echo "HATA: Build başarılı görünse de .app bulunamadı!"
+            find "$DERIVED_DATA/Build/Products" -maxdepth 4 -print
             exit 1
           fi
-          APP_NAME=$(basename "$APP_PATH")
-          echo "Bulunan uygulama: $APP_NAME"
+
           mkdir -p "$RUNNER_TEMP/IPA/Payload"
+
           cp -R "$APP_PATH" "$RUNNER_TEMP/IPA/Payload/"
+
           cd "$RUNNER_TEMP/IPA"
-          zip -r "$GITHUB_WORKSPACE/NovaAI-Unsigned.ipa" Payload
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            Payload \
+            "$GITHUB_WORKSPACE/NovaAI-Unsigned.ipa"
+
           echo "===== IPA CREATED ====="
           ls -lh "$GITHUB_WORKSPACE/NovaAI-Unsigned.ipa"
+
+      # 10. IPA yükle
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
@@ -129,12 +248,29 @@ jobs:
           path: NovaAI-Unsigned.ipa
           if-no-files-found: error
           retention-days: 7
+          compression-level: 0
 
+      # 11. Build hatalarını göster
+      - name: Show Build Errors
+        if: failure()
+        run: |
+          echo "===== BUILD ERRORS ====="
+
+          if [ -f "$RUNNER_TEMP/build.log" ]; then
+            grep -E "error:|warning:|BUILD FAILED" \
+              "$RUNNER_TEMP/build.log" \
+              | tail -100 || true
+          fi
+
+      # 12. Build günlükleri
       - name: Upload Build Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: NovaAI-Build-Logs
-          path: ${{ runner.temp }}/build.log
+          path: |
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/project-list.json
           if-no-files-found: ignore
           retention-days: 7
+          compression-level: 6
