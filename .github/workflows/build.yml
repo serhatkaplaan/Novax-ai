@@ -8,7 +8,7 @@ on:
       - main
 
 concurrency:
-  group: nova-ai-ios-build-${{ github.ref }}
+  group: nova-ai-ios-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -16,37 +16,49 @@ permissions:
 
 jobs:
   build:
-    name: Build Nova AI IPA
+    name: Nova AI Release Build
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     env:
       PROJECT_SOURCE: ${{ github.workspace }}/build-src
       DERIVED_DATA: ${{ github.workspace }}/DerivedData
 
     steps:
+      # 1. Repository
       - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
+      # 2. Xcode
       - name: Configure Xcode
         run: |
-          set -e
+          set -euo pipefail
+
+          echo "===== XCODE ====="
           xcodebuild -version
+
+          echo "===== SDKs ====="
           xcodebuild -showsdks
+
+          echo "===== RUNNER ====="
           sw_vers
           sysctl -n hw.ncpu
 
+      # 3. XcodeGen
       - name: Install XcodeGen
         run: |
-          set -e
+          set -euo pipefail
+
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
+
           xcodegen --version
 
-      - name: Extract and Detect Source
+      # 4. Source extraction
+      - name: Extract and Detect Project
         run: |
           set -euo pipefail
 
@@ -54,9 +66,11 @@ jobs:
           mkdir -p "$PROJECT_SOURCE"
 
           if [ -f "$ZIP" ]; then
+            echo "ZIP dosyası bulundu."
             unzip -q "$ZIP" -d "$PROJECT_SOURCE"
             SOURCE="$PROJECT_SOURCE"
           else
+            echo "ZIP bulunamadı. Repository kullanılacak."
             SOURCE="$GITHUB_WORKSPACE"
           fi
 
@@ -73,12 +87,12 @@ jobs:
           if [ -n "$PROJECT_FILE" ]; then
             PROJECT_DIR=$(dirname "$PROJECT_FILE")
             echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-            echo "PROJECT_YML=$PROJECT_FILE" >> "$GITHUB_ENV"
+            echo "PROJECT_TYPE=xcodegen" >> "$GITHUB_ENV"
 
           elif [ -n "$PROJECT_PATH" ]; then
             PROJECT_DIR=$(dirname "$PROJECT_PATH")
             echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-            echo "EXISTING_PROJECT=$PROJECT_PATH" >> "$GITHUB_ENV"
+            echo "PROJECT_TYPE=existing" >> "$GITHUB_ENV"
 
           else
             echo "ERROR: project.yml veya xcodeproj bulunamadı!"
@@ -86,6 +100,9 @@ jobs:
             exit 1
           fi
 
+          echo "Proje dizini: $PROJECT_DIR"
+
+      # 5. Swift Package cache
       - name: Cache Swift Packages
         uses: actions/cache@v4
         with:
@@ -96,26 +113,28 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-nova-spm-
 
+      # 6. Generate project
       - name: Generate Xcode Project
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
 
-          if [ -f "$PROJECT_DIR/project.yml" ]; then
+          if [ "$PROJECT_TYPE" = "xcodegen" ]; then
             xcodegen generate
-          else
-            echo "Mevcut Xcode projesi kullanılacak."
           fi
 
-          find "$PROJECT_DIR" -maxdepth 3 -name "*.xcodeproj" -print
+          echo "===== GENERATED PROJECTS ====="
+          find "$PROJECT_DIR" -maxdepth 4 \
+            -name "*.xcodeproj" -print
 
+      # 7. Detect scheme
       - name: Detect Project and Scheme
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
 
           PROJECT_PATH=$(find "$PROJECT_DIR" \
-            -maxdepth 3 \
+            -maxdepth 4 \
             -name "*.xcodeproj" \
             -print -quit)
 
@@ -130,7 +149,9 @@ jobs:
             -project "$PROJECT_PATH" \
             > "$GITHUB_WORKSPACE/project-list.json"
 
-          SCHEME=$(python3 - "$GITHUB_WORKSPACE/project-list.json" "$PROJECT_NAME" <<'PY'
+          SCHEME=$(python3 - \
+            "$GITHUB_WORKSPACE/project-list.json" \
+            "$PROJECT_NAME" <<'PY'
           import json
           import sys
 
@@ -140,7 +161,7 @@ jobs:
           schemes = data.get("project", {}).get("schemes", [])
 
           if not schemes:
-              print("Scheme bulunamadı!", file=sys.stderr)
+              print("HATA: Scheme bulunamadı!", file=sys.stderr)
               sys.exit(1)
 
           preferred = sys.argv[2]
@@ -154,6 +175,19 @@ jobs:
           echo "PROJECT: $PROJECT_NAME"
           echo "SCHEME: $SCHEME"
 
+      # 8. Resolve dependencies
+      - name: Resolve Swift Packages
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$DERIVED_DATA/SourcePackages"
+
+      # 9. Build
       - name: Build Nova AI
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -177,6 +211,7 @@ jobs:
             build \
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
+      # 10. Package IPA
       - name: Package Unsigned IPA
         run: |
           set -euo pipefail
@@ -191,21 +226,25 @@ jobs:
 
           if [ -z "$APP_PATH" ]; then
             echo "ERROR: .app bulunamadı!"
-            find "$DERIVED_DATA/Build/Products" -maxdepth 4 -print
+            find "$DERIVED_DATA/Build/Products" \
+              -maxdepth 5 -print
             exit 1
           fi
 
-          mkdir -p "$GITHUB_WORKSPACE/IPA/Payload"
+          mkdir -p "$RUNNER_TEMP/IPA/Payload"
 
-          cp -R "$APP_PATH" "$GITHUB_WORKSPACE/IPA/Payload/"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/IPA/Payload/"
 
-          cd "$GITHUB_WORKSPACE/IPA"
+          cd "$RUNNER_TEMP/IPA"
 
           /usr/bin/zip -qry \
-            "$GITHUB_WORKSPACE/NovaAI-Unsigned.ipa" Payload
+            "$GITHUB_WORKSPACE/NovaAI-Unsigned.ipa" \
+            Payload
 
+          echo "===== IPA CREATED ====="
           ls -lh "$GITHUB_WORKSPACE/NovaAI-Unsigned.ipa"
 
+      # 11. Upload IPA
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
@@ -215,15 +254,19 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+      # 12. Error report
       - name: Show Build Errors
         if: failure()
         run: |
           echo "===== BUILD ERRORS ====="
+
           if [ -f "$GITHUB_WORKSPACE/build.log" ]; then
             grep -E "error:|warning:|BUILD FAILED" \
-              "$GITHUB_WORKSPACE/build.log" | tail -100 || true
+              "$GITHUB_WORKSPACE/build.log" \
+              | tail -100 || true
           fi
 
+      # 13. Upload logs
       - name: Upload Build Logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -234,3 +277,4 @@ jobs:
             project-list.json
           if-no-files-found: ignore
           retention-days: 7
+          compression-level: 6
